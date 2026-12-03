@@ -18,12 +18,12 @@ Use this guide alongside [KV Cache Pool (Ascend Store)](kv_cache_pool_ascend_sto
 
 Almost every KV pool or PD disaggregation failure stems from a single failing boundary across six layers. Always isolate the owning layer **before** tuning parameters or restarting the cluster.
 
-### 1.1 Unified Control Plane and Data Plane Topology
+### 1.1 Six-Layer Component Map
 
 ```mermaid
 flowchart TB
     L0["L0: Routing / Orchestration (Optional)<br/>Load-Balance Proxy / MindIE Motor (Coordinator, KV Conductor)"]
-    L1["L1: vLLM & vLLM-Ascend Connector<br/>AscendStoreConnector / MooncakeConnectorV1 & V2 / MultiConnector"]
+    L1["L1: vLLM #38; vLLM-Ascend Connector<br/>AscendStoreConnector / MooncakeConnectorV1 #38; V2 / MultiConnector"]
 
     subgraph RA["Route A: MemCache + MemFabric"]
         L2A["L2A: MemCache (backend=memcache)<br/>MetaService / LocalService / UBSIO (L3 SSD)"]
@@ -33,10 +33,10 @@ flowchart TB
     subgraph RB["Route B: Mooncake + HIXL"]
         L2B["L2B: Mooncake Store (backend=mooncake)<br/>mooncake_master / HTTP Metadata / FileStorage (SSD)"]
         L3B["L3B: Mooncake TransferEngine (Classic / TENT)<br/>AscendDirectTransport / MemFabricTransport (PD P2P)"]
-        L4B["L4: CANN Communication & Runtime<br/>HIXL (HIXL_CS / ADXL) / HCCL / HCCP / ACL Runtime"]
+        L4B["L4: CANN Communication #38; Runtime<br/>HIXL (HIXL_CS / ADXL) / HCCL / HCCP / ACL Runtime"]
     end
 
-    L5["L5: Hardware, OS, Driver & Interconnect<br/>A2 (RoCE) | A3 (HCCS / SDMA / FabricMem) | A5 (UB / UBoE / Host RoCE)<br/>Linux Buddy / Hugepages / NUMA / Switch PFC & DSCP"]
+    L5["L5: Hardware, OS, Driver #38; Interconnect<br/>A2 (RoCE) | A3 (HCCS / SDMA / FabricMem) | A5 (UB / UBoE / Host RoCE)<br/>Linux Buddy / Hugepages / NUMA / Switch PFC #38; DSCP"]
 
     L0 -->|"HTTP / ZMQ KV Events"| L1
     L1 --> L2A
@@ -49,46 +49,48 @@ flowchart TB
     L4B --> L5
 ```
 
-### 1.2 Rapid Fault Demarcation Decision Tree
+### 1.2 Find the Failing Layer
 
 ```mermaid
 flowchart LR
     S["KV Pool / PD<br/>Issue"] --> Q1{"Startup / Init<br/>or Runtime?"}
 
     Q1 -->|"Startup / Init"| S1{"Earliest Error<br/>Signature?"}
-    S1 -->|"Config / qos_priority /<br/>MMC_LOCAL_CONFIG_PATH"| F1["L1 Connector & Config<br/>Section 3.1"]
-    S1 -->|"AccLink errno:111 /<br/>Client not available"| F2["L2/L3 Control Plane & HA<br/>Section 3.2"]
-    S1 -->|"207001 / EL0018 / ENOMEM /<br/>HalMemCreate / 0x1f466"| F3["L3/L5 Memory & Hugepages<br/>Section 3.3"]
-    S1 -->|"503900 / EI0014 / HCOM 101 /<br/>protocol_desc / CheckQpReady"| F4["L4/L5 Interconnect & Protocol<br/>Section 3.4"]
+    S1 -->|"Config / qos_priority /<br/>MMC_LOCAL_CONFIG_PATH"| F1["L1 Connector #38; Config<br/>Section 3.1"]
+    S1 -->|"AccLink errno:111 /<br/>Client not available"| F2["L2/L3 Control Plane #38; HA<br/>Section 3.2"]
+    S1 -->|"207001 / EL0018 / ENOMEM /<br/>HalMemCreate / 0x1f466"| F3["L3/L5 Memory #38; Hugepages<br/>Section 3.3"]
+    S1 -->|"503900 / EI0014 / HCOM 101 /<br/>protocol_desc / CheckQpReady"| F4["L4/L5 Interconnect #38; Protocol<br/>Section 3.4"]
 
     Q1 -->|"Runtime"| R1{"Primary<br/>Symptom?"}
-    R1 -->|"0% L1 hit<br/>(no errors)"| F5["L0 Routing + L1 Hash Seed<br/>Sections 3.5 & 3.6"]
+    R1 -->|"0% L1 hit<br/>(no errors)"| F5["L0 Routing + L1 Hash Seed<br/>Sections 3.5 #38; 3.6"]
     R1 -->|"Hang / Timeout<br/>(103901 / 107020 / 507046)"| F6["First Error: L2 -> L3 -> L4 plog<br/>Section 3.5"]
     R1 -->|"Garbled Output /<br/>Accuracy Drop"| F7["CHECKSUM=1 + kv_trace<br/>Section 3.5"]
     R1 -->|"TTFT / TPOT /<br/>Goodput Drop"| F8["Compute vs H2D vs Eviction<br/>Section 4"]
 ```
 
-### 1.3 Symptom-to-Layer Quick Lookup Matrix
+### 1.3 Log-to-Layer Table
 
-| Symptom / Log Signature | Primary Layer | Route | First Command / Check |
-| :--- | :--- | :--- | :--- |
-| `Invalid key <ock.mmc.log_path>` / `MMC_LOCAL_CONFIG_PATH is not set` (`rc=-3000`) | L1 / L2A | Route A | Inspect `mmc-local.conf` keys and <code>env &#124; grep MMC_</code> |
-| `ValueError: Invalid qos_priority ... QoS must be an integer in [0, 4]` | L1 | Both | Check `kv_connector_extra_config.qos_priority` and `MF_DEVICE_UB_QOS` |
-| `MemCache (hybm) store initialization failed ... version.info` | L1 / L5 | Route A | Check `/usr/local/Ascend/driver/version.info` mount inside container |
-| `Trying to connect to 127.0.0.1:6000 errno:111` (when Meta is on another port) | L2A | Route A | Check `mmc-local.conf` for typo `meta_service.config_store_url` instead of `local_service.config_store_url` |
-| `master_client.cpp:468 Client not available` / `retry 1/20` | L2B | Route B | `curl http://<master>:9003/health` and check `mooncake.json` `master_server_address` |
-| `Failed to allocate memory: 207001` / `EL0018` / `mmap ... Cannot allocate memory` | L3 / L5 | Both | Check `/proc/buddyinfo` 2 MB blocks, `grep -i huge /proc/meminfo`, `mfcli mem scan` |
-| `protocol_desc=ub_rtp:device conflicts with InterconType=2` (`ErrorNo: 503900`) | L4 | Route B | Unset conflicting `ASCEND_GLOBAL_RESOURCE_CONFIG` or align with board interconnect type |
-| `SocketHandShakePlugin: connect() ... Connection refused [111]` (`openSegment failed`) | L3B | Route B | Verify peer TransferEngine RPC IP/port and host firewall (`HCCL_IF_IP` / `local_hostname`) |
-| `[Channel] Create failed ... HixlCSClientConnect failed, timeout:33064 ms` | L4 / L5 | Route B | Inspect HIXL plog EID/plane (`plane_pg_0` on standalone A5 without a scale-out switch) and `hccn_tool`/`urma_admin` |
-| `TransferEngine initialization previously failed. Restart the process...` | L1 / L3B | Route B | Find the **first** initialization error earlier in the same log, fix it, then restart the process |
-| `Failed to start put ... insufficient space` (`rc=-200`) / `MMC_NOT_ENOUGH_MEMORY (-3016)` | L2 | Both | Check `:9003/metrics/summary` or MetaService `/metrics`; lower eviction high watermark or add DRAM |
-| `BUFFER_OVERFLOW (-10)` during `FileStorage::AllocateBatch` | L2B | Route B | Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (1 GB aligned on FabricMem) |
-| `OffloadObjectHeartbeat failed ... SEGMENT_NOT_FOUND (-101)` | L2B / L1 | Route B | Raise `mooncake_master --client_ttl=120` when `enable_cpu_binding=true` |
-| `External prefix cache hit rate: 0.0%` with healthy store & non-zero stored keys | L0 / L1 | Both | Verify identical `PYTHONHASHSEED=0`, `lcm_block_size` <= prompt length, and KV event delivery |
-| `507018` (`HybmBatchWrite` AICPU) / `107020` (`HYBM NOTIFY_WAIT`) | L3A / L4 | Route A | Run `mfcli kernel info`, check `libcann_hybm_kernel.so` and `device_urma` link health |
-| `507046` / `103901` (`HIXL` timeout / `NOTIFY_WAIT` hang under concurrency) | L4 / L5 | Route B | Check timeout hierarchy (`MC_TRANSFER_TIMEOUT > 2 * ASCEND_TRANSFER_TIMEOUT`) and RoCE PFC/DSCP |
-| `Deserialize container size: 0 exceeds limit: 1048576` on `is_exist` miss | L2A | Route A | Known benign log spam on MemCache 1.3.0 (`Ascend/memcache#414`); ignore on miss or upgrade |
+Copy the error text into the first column and run the check. Open **Case** for what that result means and the change to make. A few check cells already name the change; the case page has the same fix together with the failure around it.
+
+| Symptom / Log Signature | Primary Layer | Route | First Command / Check | Case |
+| :--- | :--- | :--- | :--- | :--- |
+| `Invalid key <ock.mmc.log_path>` / `MMC_LOCAL_CONFIG_PATH is not set` (`rc=-3000`) | L1 / L2A | Route A | Inspect `mmc-local.conf` keys and <code>env &#124; grep MMC_</code> | [Config path](#case-mmc-config) · [Q3](#case-invalid-log-path) |
+| `ValueError: Invalid qos_priority ... QoS must be an integer in [0, 4]` | L1 | Both | Check `kv_connector_extra_config.qos_priority` and `MF_DEVICE_UB_QOS` | [QoS range](#case-qos-priority) |
+| `MemCache (hybm) store initialization failed ... version.info` | L1 / L5 | Route A | Check `/usr/local/Ascend/driver/version.info` mount inside container | [Q1](#case-version-info) |
+| `Trying to connect to 127.0.0.1:6000 errno:111` (when Meta is on another port) | L2A | Route A | Check `mmc-local.conf` for typo `meta_service.config_store_url` instead of `local_service.config_store_url` | [Q2](#case-port-6000) |
+| `master_client.cpp:468 Client not available` / `retry 1/20` | L2B | Route B | `curl http://<master>:9003/health` and check `mooncake.json` `master_server_address` | [Master health](#case-client-not-available) |
+| `Failed to allocate memory: 207001` / `EL0018` / `mmap ... Cannot allocate memory` | L3 / L5 | Both | Check `/proc/buddyinfo` 2 MB blocks, `grep -i huge /proc/meminfo`, `mfcli mem scan` | [3.3 Memory](#case-memory) · [Q7](#case-207001) |
+| `protocol_desc=ub_rtp:device conflicts with InterconType=2` (`ErrorNo: 503900`) | L4 | Route B | Unset conflicting `ASCEND_GLOBAL_RESOURCE_CONFIG` or align with board interconnect type | [protocol_desc](#case-protocol-desc) |
+| `SocketHandShakePlugin: connect() ... Connection refused [111]` (`openSegment failed`) | L3B | Route B | Verify peer TransferEngine RPC IP/port and host firewall (`HCCL_IF_IP` / `local_hostname`) | [TCP refused](#case-handshake-refused) |
+| `[Channel] Create failed ... HixlCSClientConnect failed, timeout:33064 ms` | L4 / L5 | Route B | Inspect HIXL plog EID/plane (`plane_pg_0` on standalone A5 without a scale-out switch) and `hccn_tool`/`urma_admin` | [Q12](#case-hixl-timeout) |
+| `TransferEngine initialization previously failed. Restart the process...` | L1 / L3B | Route B | Find the **first** initialization error earlier in the same log, fix it, then restart the process | [First init error](#case-te-latch) |
+| `Failed to start put ... insufficient space` (`rc=-200`) / `MMC_NOT_ENOUGH_MEMORY (-3016)` | L2 | Both | Check `:9003/metrics/summary` or MetaService `/metrics`; lower eviction high watermark or add DRAM | [Q14](#case-insufficient-space) |
+| `BUFFER_OVERFLOW (-10)` during `FileStorage::AllocateBatch` | L2B | Route B | Increase `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (1 GB aligned on FabricMem) | [Q9](#case-buffer-overflow) |
+| `OffloadObjectHeartbeat failed ... SEGMENT_NOT_FOUND (-101)` | L2B / L1 | Route B | Raise `mooncake_master --client_ttl=120` when `enable_cpu_binding=true` | [client_ttl](#case-segment-not-found) |
+| `External prefix cache hit rate: 0.0%` with healthy store & non-zero stored keys | L0 / L1 | Both | Verify identical `PYTHONHASHSEED=0`, `lcm_block_size` <= prompt length, and KV event delivery | [Hit-rate checklist](#case-zero-hit) |
+| `507018` (`HybmBatchWrite` AICPU) / `107020` (`HYBM NOTIFY_WAIT`) | L3A / L4 | Route A | Run `mfcli kernel info`, check `libcann_hybm_kernel.so` and `device_urma` link health | [Stream hang](#case-stream-hang) |
+| `507046` / `103901` (`HIXL` timeout / `NOTIFY_WAIT` hang under concurrency) | L4 / L5 | Route B | Check timeout hierarchy (`MC_TRANSFER_TIMEOUT > 2 * ASCEND_TRANSFER_TIMEOUT`) and RoCE PFC/DSCP | [Q19](#case-notify-wait) |
+| `Deserialize container size: 0 exceeds limit: 1048576` on `is_exist` miss | L2A | Route A | Known benign log spam on MemCache 1.3.0 (`Ascend/memcache#414`); ignore on miss or upgrade | [Q17](#case-deserialize-miss) |
 
 ---
 
@@ -276,7 +278,7 @@ Run this checklist whenever `vllm serve` exits before printing `Application star
     - **Route B**: Include `site-packages/mooncake` and `/usr/local/lib` in `LD_LIBRARY_PATH`, and verify `ldd $(python3 -c "import hixl; print(hixl.__file__)")` resolves `libcann_hixl.so` from the active `ASCEND_HOME_PATH`.
 
 4. **Strict configuration validation pitfalls**:
-    - **Missing `MMC_LOCAL_CONFIG_PATH`**: `ERROR [MMC mmc.cpp:309 mmc_init] MMC_LOCAL_CONFIG_PATH is not set` (`rc=-3000`).
+    - <a id="case-mmc-config"></a>**Missing `MMC_LOCAL_CONFIG_PATH`**: `ERROR [MMC mmc.cpp:309 mmc_init] MMC_LOCAL_CONFIG_PATH is not set` (`rc=-3000`). Run `env | grep MMC_`. No output, or an empty `MMC_LOCAL_CONFIG_PATH`, means this process was started without the local config file: `export MMC_LOCAL_CONFIG_PATH=/path/to/mmc-local.conf` and restart. If the variable is already set, the file it points to is the next place to look (the invalid-key case below).
     - **Meta-only keys in `mmc-local.conf`**: Keys such as `ock.mmc.log_path` are accepted in `mmc-meta.conf`, but **strictly rejected** in `mmc-local.conf`:
 
       ```text
@@ -284,7 +286,9 @@ Run this checklist whenever `vllm serve` exits before printing `Application star
       ERROR [MMC mmc.cpp:239 LoadAndValidateConfig] Failed to setup config
       ```
 
-    - **Invalid `qos_priority`**: Both `MemcacheBackend` and `MooncakeBackend` validate `qos_priority` as an integer in `[0, 4]` at startup and fail fast:
+      **Fix**: Remove `ock.mmc.log_path` from `mmc-local.conf` and restart. [Q3](#case-invalid-log-path) records this misconfiguration and the related `Disk path not exist` failure.
+
+    - <a id="case-qos-priority"></a>**Invalid `qos_priority`**: Both `MemcacheBackend` and `MooncakeBackend` validate `qos_priority` as an integer in `[0, 4]` at startup and fail fast. Set `kv_connector_extra_config.qos_priority` to an integer in that range and restart:
 
       ```text
       ValueError: Invalid qos_priority 9 in kv_connector_extra_config: QoS must be an integer in [0, 4].
@@ -333,7 +337,7 @@ Run this checklist whenever `vllm serve` exits before printing `Application star
 
        Confirm `service_ready=true`, `Clients > 0`, and `Mem Storage` denominator equals the sum of mounted `global_segment_size` across all contributing workers.
 
-    2. **Diagnose `Client not available` / retry loops**:
+    2. <a id="case-client-not-available"></a>**Diagnose `Client not available` / retry loops**:
        When `master_server_address` is unreachable or `mooncake_master` is down, the client retries 20 times before aborting:
 
        ```text
@@ -341,11 +345,13 @@ Run this checklist whenever `vllm serve` exits before printing `Application star
        W1128 22:04:15.256403 real_client.cpp:1189] Failed to create client on port 13769, retry 1/20
        ```
 
-       Check port reachability (`nc -zv <master_ip> 50088`), `metadata_server` HTTP reachability (`http://<meta_ip>:8080/metadata`), and ensure HTTP proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`) are **unset** so local requests do not route through a corporate proxy.
+       If `curl http://<master_ip>:9003/health` fails to connect, `mooncake_master` is down or `master_server_address` in `mooncake.json` points at the wrong host or port. If `/health` succeeds and the client still logs `Client not available`, check port `50088` (`nc -zv <master_ip> 50088`), `metadata_server` (`http://<meta_ip>:8080/metadata`), and **unset** `http_proxy`, `https_proxy`, `HTTP_PROXY`, and `HTTPS_PROXY` so local requests do not go through a corporate proxy.
 
-    3. **Stale segments & `SEGMENT_NOT_FOUND (-101)`**:
+    3. <a id="case-segment-not-found"></a>**Stale segments & `SEGMENT_NOT_FOUND (-101)`**:
         - When restarting vLLM during debugging, restart `mooncake_master` together or wait for `client_ttl` expiry to avoid `warn=segment_already_exists`.
         - If `OffloadObjectHeartbeat failed, error code is SEGMENT_NOT_FOUND` appears with `enable_cpu_binding=true`, vLLM-Ascend's `bind_cpus()` / `migratepages` starved Mooncake's background Ping thread under the default `client_ttl=10`. Raise `mooncake_master --client_ttl=120` and upgrade Mooncake to `> v0.3.11` for automatic `LOCAL_DISK` remounting.
+
+<a id="case-memory"></a>
 
 ### 3.3 Memory Allocation, Hugepages, Alignment & MR Registration (L3 / L5)
 
@@ -389,7 +395,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 #### High-Frequency Link-Establishment Failures
 
 1. **Layer 3 Handshake vs. Layer 4 Data Channel Demarcation**:
-    - **Layer 3 TCP handshake failure (0.2 ms fast fail)**:
+    - <a id="case-handshake-refused"></a>**Layer 3 TCP handshake failure (0.2 ms fast fail)**:
 
       ```text
       E1128 22:19:50.634300 transfer_metadata_plugin.cpp:1291] SocketHandShakePlugin: connect()192.0.2.10:59999: Connection refused [111]
@@ -409,7 +415,7 @@ grep -rnE 'HixlServer|HixlClient|UbMemEndpoint|AdxlInnerEngine|Connect statistic
 
       **Root cause**: TCP handshake succeeded, but UB/RoCE data-plane channel creation timed out. On standalone 8-card A5 servers without an external scale-out switch, auto-generated `plane_pg_0` (`003f:0300` scale-out EID) has no remote peer and loops `errNo=114 (EALREADY)` until timeout ([cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059)). On multi-node A2/A3 RoCE clusters, check `hccn_tool -i <id> -tls -g` (TLS switch must match on all nodes!), `hccn_tool -i <id> -link -g`, and cross-node `hccn_tool -i <id> -ping -g address <peer_ip>`.
 
-2. **`protocol_desc` vs. `InterconType` conflict on A5**:
+2. <a id="case-protocol-desc"></a>**`protocol_desc` vs. `InterconType` conflict on A5**:
 
    ```text
    E19999: protocol_desc=ub_rtp:device conflicts with InterconType=2 [GenScaleOutByProtocolDesc][endpoint_generator_v2.cc:238]
@@ -442,6 +448,8 @@ Always enforce these inequalities:
 - `mooncake_master --default_kv_lease_ttl (ms) > max(ASCEND_CONNECT_TIMEOUT, ASCEND_TRANSFER_TIMEOUT)`.
 - On RoCE clusters, keep `HCCL_RDMA_TIMEOUT` aligned so an RDMA retry storm does not outlive `ASCEND_TRANSFER_TIMEOUT` ([cann/hixl#1090](https://gitcode.com/cann/hixl/issues/1090)).
 
+<a id="case-te-latch"></a>
+
 #### 2. `TransferEngine initialization previously failed` Latch Guard
 
 If a process retries `TransferEngine` initialization after an earlier failure, vLLM Ascend intentionally latches the failure to prevent native transport leaks ([Public FAQ #8](../../faqs.md#8-does-vllm-ascend-support-prefill-decode-pd-disaggregation-feature)):
@@ -453,6 +461,8 @@ If a process retries `TransferEngine` initialization after an earlier failure, v
 
 **Action**: Scroll **up** to Attempt 1's native error (such as `ErrorNo: 503900` or `CheckIp`), fix the root cause, and **restart the worker process**.
 
+<a id="case-stream-hang"></a>
+
 #### 3. Device Stream Hang / AICPU Faults (`507018`, `507046`, `107020`, `103901`)
 
 - **`507018` (`AclrtSynchronizeStream` / `HybmBatchWrite` AICPU error)**:
@@ -462,6 +472,8 @@ If a process retries `TransferEngine` initialization after an earlier failure, v
     1. Collect `msnpureport -f` and grep `device_fw.log` for `sdma move COMPERR ERROR` or `error cqe`.
     2. Check peer process liveness (did a peer rank crash mid-write?) and verify switch PFC / DSCP consistency (Section 4.3).
     3. On Route A, verify `memcache_hybrid` / `memfabric_hybrid` includes the disconnect drain-window alignment fix ([Ascend/memfabric_hybrid#659](https://gitcode.com/Ascend/memfabric_hybrid/issues/659)) and Meta lock-free cleanup fix ([Ascend/memcache#390](https://gitcode.com/Ascend/memcache/issues/390)).
+
+<a id="case-zero-hit"></a>
 
 #### 4. Zero (`0%`) L1 External Prefix Cache Hit Rate Checklist
 
@@ -510,17 +522,17 @@ When vLLM Ascend runs behind a load-balancing proxy or an orchestrator such as [
 flowchart LR
     P["Performance<br/>Regression"] --> M1{"Degraded KPI?"}
 
-    M1 -->|"TTFT spikes<br/>(L1 hit OK)"| P1["Check L1 Load Latency & Lookup"]
+    M1 -->|"TTFT spikes<br/>(L1 hit OK)"| P1["Check L1 Load Latency #38; Lookup"]
     P1 --> P1a["1. [Metric] vllm:ascend_store_load_get_duration_seconds<br/>2. [Metric] Master ExistKey batch latency<br/>(https://gitcode.com/Ascend/memcache/issues/424)<br/>3. [Tool] mfcli benchmark / msprof (H2D / Fabric BW)"]
 
-    M1 -->|"TTFT spikes<br/>(L1 hit dropped)"| P2["Check Eviction & Hashing"]
+    M1 -->|"TTFT spikes<br/>(L1 hit dropped)"| P2["Check Eviction #38; Hashing"]
     P2 --> P2a["1. [Metric] memcache_evict_operations_total / Mooncake Eviction<br/>2. [Config] PYTHONHASHSEED=0 / KV Conductor routing<br/>3. [Issue] SSD warm-up stalls<br/>(https://gitcode.com/Ascend/memcache/issues/401)"]
 
-    M1 -->|"TPOT spikes<br/>(concurrency)"| P3["Check HBM Preemption & D2H"]
+    M1 -->|"TPOT spikes<br/>(concurrency)"| P3["Check HBM Preemption #38; D2H"]
     P3 --> P3a["1. [Log] NPU KV cache usage >= 99% (preemption)<br/>2. [Metric] vllm:ascend_store_delayed_release_blocks growing<br/>3. [Log] ptracer URMA batch copy waits (NUMA / UB QoS)<br/>(https://gitcode.com/Ascend/memfabric_hybrid/issues/703)"]
 
     M1 -->|"Low fabric<br/>bandwidth"| P4["Isolate Fabric vs Small-IO vs OS"]
-    P4 --> P4a["1. [Tool] urma_perftest / mfcli benchmark<br/>2. [Log] plog avg size / msprof aclrtMallocWithCfg<br/>(https://gitcode.com/cann/hixl/issues/1089)<br/>3. [Config] RoCE PFC/DSCP (hccn_tool) & A5 hugepages (mfcli mem scan)"]
+    P4 --> P4a["1. [Tool] urma_perftest / mfcli benchmark<br/>2. [Log] plog avg size / msprof aclrtMallocWithCfg<br/>(https://gitcode.com/cann/hixl/issues/1089)<br/>3. [Config] RoCE PFC/DSCP (hccn_tool) #38; A5 hugepages (mfcli mem scan)"]
 ```
 
 ### 4.2 Metrics & Profiling Toolchain
@@ -592,6 +604,8 @@ The entries below aggregate recurring production issues across `vllm-ascend`, `A
 
 Status legend: ✅ Resolved · 🟡 Partially resolved or mitigation only · ❌ Unresolved. Status was last verified against the linked issues on 2026-12-02.
 
+<a id="case-version-info"></a>
+
 #### Q1: `MemCache (hybm) store initialization failed with return code -1` ("driver does not support mf")
 
 - **Status**: 🟡 Partially resolved — [vllm-ascend#20929](https://github.com/vllm-project/vllm-ascend/issues/20929) was closed by [vllm-ascend#21700](https://github.com/vllm-project/vllm-ascend/pull/21700) (merged 2026-11-26, on `main` and `releases/v0.34.0`): the bare `assert res == 0` is replaced by a `RuntimeError` that reports the return code, the detected `Innerversion`, and the mount hint. The fail-fast precheck before weight loading proposed in the same issue is not implemented, so the failure is still detected only after the weights load.
@@ -599,12 +613,16 @@ Status legend: ✅ Resolved · 🟡 Partially resolved or mitigation only · ❌
 - **Root cause**: Container mounted only `/usr/local/Ascend/driver/lib64`, omitting `/usr/local/Ascend/driver/version.info` required by MemFabric's driver whitelist precheck.
 - **Resolution**: Mount `-v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro` and verify `version.info` contains a supported HDK `Innerversion`.
 
+<a id="case-port-6000"></a>
+
 #### Q2: MemCache worker connects to `127.0.0.1:6000` despite configuring a custom port
 
 - **Status**: ❌ Unresolved — [Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381) is still open: MemCache neither rejects nor warns about Meta-only keys in `mmc-local.conf`. Use the workaround below.
 - **Exact symptom**: `Trying to connect to 127.0.0.1:6000 errno:111` even though `MetaService` is listening on another port ([Ascend/memcache#381](https://gitcode.com/Ascend/memcache/issues/381)).
 - **Root cause**: `mmc-local.conf` accidentally used `ock.mmc.meta_service.config_store_url` instead of `ock.mmc.local_service.config_store_url`. MemCache loads the meta key without warning and falls back to default port `6000`.
 - **Resolution**: Replace with `ock.mmc.local_service.config_store_url = tcp://<meta_ip>:<port>`.
+
+<a id="case-invalid-log-path"></a>
 
 #### Q3: `Invalid key <ock.mmc.log_path>` or `Disk path not exist` in `mmc-local.conf`
 
@@ -638,6 +656,8 @@ Status legend: ✅ Resolved · 🟡 Partially resolved or mitigation only · ❌
 
 Status legend as in 5.1. Status was last verified against the linked issues on 2026-12-02.
 
+<a id="case-207001"></a>
+
 #### Q7: `207001` / `EL0018` host OOM even though `free -h` shows hundreds of GB available
 
 - **Status**: 🟡 Mitigation only — the failure mode is documented in [Public FAQ #26](../../faqs.md#faq-host-pinned-memory-207001) (added by [vllm-ascend#23143](https://github.com/vllm-project/vllm-ascend/pull/23143)); no upstream fix issue exists because the cause is host memory fragmentation, not a software defect. [cann/hixl#1024](https://gitcode.com/cann/hixl/issues/1024) (closed 2026-11-14) is related but has a different signature.
@@ -651,6 +671,8 @@ Status legend as in 5.1. Status was last verified against the linked issues on 2
 - **Exact symptom**: Startup crashes when `ASCEND_ENABLE_USE_FABRIC_MEM=1` and `enable_ssd_offload=true` (`MallocMem` case: [cann/hixl#991](https://gitcode.com/cann/hixl/issues/991)).
 - **Root cause**: FabricMem requires every allocation to be an integer multiple of **1 GB**, while Mooncake's default `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` (1.25 GB) is not 1 GB-aligned.
 - **Resolution**: Set `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` to an integer multiple of `1073741824` (for example `2147483648` = 2 GB). Also check [KV Cache Pool FAQ Issue 8](kv_cache_pool_ascend_store.md#issue-8-lazy-init-for-kv-pool-with-fabric-memory-and-specific-models) for HDK < 26.1 lazy-init behavior.
+
+<a id="case-buffer-overflow"></a>
 
 #### Q9: `BUFFER_OVERFLOW (-10)` during Mooncake SSD offload reads
 
@@ -676,6 +698,8 @@ Status legend as in 5.1. Status was last verified against the linked issues on 2
 
 Status legend as in 5.1. Status was last verified against the linked issues on 2026-12-02.
 
+<a id="case-hixl-timeout"></a>
+
 #### Q12: A5 standalone 8-card server hits `HixlCSClientConnect failed, timeout:33064 ms` on cross-card PD / TransferEngine
 
 - **Status**: ❌ Unresolved — [cann/hixl#1059](https://gitcode.com/cann/hixl/issues/1059) is still open: maintainers state that the 650 model does not yet support automatic UBC endpoint generation (under development) and recommend a manual `LocalCommRes` ([A5 LocalCommRes configuration guide](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md)). [cann/hixl#1023](https://gitcode.com/cann/hixl/issues/1023) was closed on 2026-11-25 under the `wait-feedback` process and is explicitly not confirmed fixed.
@@ -689,6 +713,8 @@ Status legend as in 5.1. Status was last verified against the linked issues on 2
 - **Exact symptom**: Cross-node HIXL connection fails peer validation when hosts have multiple NICs ([cann/hixl#1034](https://gitcode.com/cann/hixl/issues/1034)).
 - **Root cause**: Control-plane `HCCL_IF_IP` / `local_hostname` resolved to a different interface than the peer's advertised NIC.
 - **Resolution**: Pin `VLLM_HOST_IP`, `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`, and `mooncake.json` `local_hostname` to the exact same routable high-speed NIC across all nodes. If the NICs cannot be unified, add a host route so traffic to the peer leaves through the advertised NIC: `ip route add <peer_ip>/32 dev <nic> src <advertised_ip>`.
+
+<a id="case-insufficient-space"></a>
 
 #### Q14: `NO_AVAILABLE_HANDLE (-200)` on Mooncake `put` or `MMC_ERROR (-1)` / `-3016` on concurrent MemCache `BatchPut`
 
@@ -710,6 +736,8 @@ Status legend as in 5.1. Status was last verified against the linked issues on 2
 - **Exact symptom**: Layerwise save intermittently fails with `-3102` ([Ascend/memcache#386](https://gitcode.com/Ascend/memcache/issues/386)) or `gva 0` after DRAM eviction when data remains only on SSD ([Ascend/memcache#377](https://gitcode.com/Ascend/memcache/issues/377)).
 - **Resolution**: Upgrade `memcache_hybrid` past `#377` / `#391`. For `-3102` there is no fix yet: raise the lease TTL (`ock.mmc.meta.lease_ttl_ms`) so local GVAs stay valid.
 
+<a id="case-deserialize-miss"></a>
+
 #### Q17: `is_exist` miss spams `ERROR [MMC mmc_msg_packer.h:169 Deserialize] container size: 0 exceeds limit: 1048576`
 
 - **Status**: ✅ Resolved — [Ascend/memcache#414](https://gitcode.com/Ascend/memcache/issues/414) (closed 2026-11-16, label `resolved`); upgrade `memcache_hybrid` past `#414`.
@@ -723,6 +751,8 @@ Status legend as in 5.1. Status was last verified against the linked issues on 2
 - **Exact symptom**: `get` fails with `-800` and remote buffer lookup error ([Mooncake#4363](https://github.com/kvcache-ai/Mooncake/pull/4363), [#4872](https://github.com/kvcache-ai/Mooncake/issues/4872), [vllm-ascend#22653](https://github.com/vllm-project/vllm-ascend/issues/22653)).
 - **Root cause**: Peer restarted or evicted/unregistered its segment while stale metadata remained cached, or a worker failed to register all KV cache tensors before serving.
 - **Resolution**: Verify `Registered Mooncake KV caches` count matches all layers/groups at startup; restart `mooncake_master` cleanly if segments are orphaned, or upgrade Mooncake for automatic stale-segment invalidation.
+
+<a id="case-notify-wait"></a>
 
 #### Q19: `NOTIFY_WAIT` hang (`103901` / `507046` / `107020`) under long-context concurrency
 
